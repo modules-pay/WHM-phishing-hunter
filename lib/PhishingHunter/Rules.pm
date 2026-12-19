@@ -21,7 +21,7 @@ our %WEIGHT = (
     tg_exfil       => 25,
     discord_exfil  => 25,
     post_creds     => 20,
-    mail_creds     => 30,
+    mail_creds     => 30,    # e-mail fixo de fora da conta
     save_creds     => 30,
     results_file   => 35,
     webshell       => 45,
@@ -32,7 +32,7 @@ our %WEIGHT = (
     htaccess_block => 20,
     kit_name       => 10,
     password_form  => 10,
-    card_form      => 20,
+    card_form      => 15,
     bank_form      => 15,
     brand_title    => 25,
     form_external  => 15,
@@ -60,6 +60,8 @@ our @BRANDS = (
 # campo de senha/cartão lido direto do formulário ($_POST['senha'], $_REQUEST["cvv"]...)
 my $POSTCRED = qr{\$_(?:post|request)\s*\[\s*['"]?(?:pass(?:word|wd)?|senha\w*|pwd|cvv2?|cvc|cc_?num\w*|card_?num\w*|cart[aã]o\w*|num_?cartao|cpf|otp|pin|assinatura\w*|ag[eê]ncia|conta)\b}i;
 use constant SMALL => 30 * 1024;    # scripts de envio dos kits são pequenos (o wp-login.php tem ~50 KB)
+# plugins de segurança guardam assinaturas de malware no próprio código
+my $SECURITY_PLUGIN = qr{/wp-content/plugins/(?:security-malware-firewall|cleantalk[\w-]*|wordfence|sucuri-scanner|defender-security|wp-defender|better-wp-security|ithemes-security[\w-]*|malcare-security|gotmls|anti-malware[\w-]*|all-in-one-wp-security[\w-]*|ninjafirewall|wp-security-audit-log|wphospital[\w-]*|bulletproof-security|shield-security|wp-cerber|virusdie[\w-]*)/}i;
 my $SHELL = qr{(?:filesman|wso\s*shell|wso_version|c99shell|c99_|r57shell|b374k|indoxploit|alfa\s*team|alfa_data|mini\s*shell|0byte\s*v|marijuana\s*shell)}i;
 
 sub _type {
@@ -101,21 +103,34 @@ sub analyze {
     if ( $type eq 'php' ) {
         my $small = length($s) <= SMALL;
         my $creds = $s =~ $POSTCRED;
-        $add->( 'mail_creds', qr{\bmail\s*\(}i ) if $small && $creds && $s =~ /\bmail\s*\(/i;
+        # kits mandam para um endereço fixo do invasor; sistemas legítimos mandam para o e-mail do próprio usuário
+        if ( $small && $creds && $s =~ /\bmail\s*\(/i ) {
+            my @ext = grep { my $d = lc( ( split /\@/ )[1] // '' ); !grep { $d eq $_ || $d =~ /\.\Q$_\E\z/ } @{ $c->{domains} || [] } }
+              $s =~ /['"]\s*([A-Za-z0-9._%+\-]+\@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\s*['"]/g;
+            $add->( 'mail_creds', qr{\bmail\s*\(}i ) if @ext;
+        }
         $add->( 'save_creds', qr{(?:fopen|file_put_contents|fwrite)\s*\(}i )
           if $small && $creds && $s =~ /(?:fopen|file_put_contents|fwrite)\s*\(/i && $s =~ /\.(?:txt|log|html?|csv)['"]/i;
         # captura de senha/cartão só pesa quando o mesmo arquivo manda os dados para algum lugar
         $add->( 'post_creds', $POSTCRED )
           if $creds && ( $hit{tg_exfil} || $hit{discord_exfil} || $hit{mail_creds} || $hit{save_creds} || ( $small && $s =~ /curl_exec|file_get_contents\s*\(\s*['"]https?:/i ) );
         my $shell_re = qr{(?:(?:system|shell_exec|passthru|popen|proc_open|pcntl_exec|exec)\s*\(\s*(?:base64_decode\s*\(\s*)?\$_(?:get|post|request|cookie|server)|(?:eval|assert|create_function)\s*\(\s*(?:base64_decode\s*\(\s*)?(?:stripslashes\s*\(\s*)?\$_(?:get|post|request|cookie))}i;
-        if    ( $s =~ $SHELL )    { $add->( 'webshell', $SHELL ); }
-        elsif ( $s =~ $shell_re ) { $add->( 'webshell', $shell_re ); }
+        my $evalin = qr{(?:\beval|\bassert|create_function)\s*\([^;]{0,200}?\$_(?:get|post|request|cookie)\b}i;
+        my %names;
+        $names{ lc $1 }++ while $s =~ /($SHELL)/g;
+        my $sig_list = keys %names >= 3 || $c->{rel} =~ $SECURITY_PLUGIN;    # lista de assinaturas de um antivírus
+        if    ( $s =~ $shell_re )             { $add->( 'webshell', $shell_re ); }
+        elsif ( $s =~ $evalin )               { $add->( 'webshell', $evalin ); }
+        elsif ( %names && !$sig_list )        { $add->( 'webshell', $SHELL ); }
         my $obf = qr{(?:eval|assert)\s*\(\s*(?:@?\s*)?(?:base64_decode|gzinflate|gzuncompress|gzdecode|str_rot13|strrev|rawurldecode|hex2bin|convert_uudecode)\s*\(}i;
         $add->( 'obfuscated', $obf ) if $s =~ $obf || ( $s =~ /\beval\s*\(/i && $s =~ /[A-Za-z0-9+\/=]{4000,}|(?:\\x[0-9a-fA-F]{2}){60,}/ );
-        if ( $c->{rel} =~ m{(?:\A|/)wp-content/uploads/|(?:\A|/)uploads?/}i && !( length($s) < 200 && $s =~ /silence is golden/i ) ) {
-            $add->('php_in_uploads');
+        if (   $c->{rel} =~ m{(?:\A|/)uploads/}
+            && $c->{rel} !~ m{/(?:plugins|vendor|components|modules|libraries|node_modules|themes)/}
+            && $s =~ /\$_(?:get|post|request|cookie|files|server)|eval\s*\(|assert\s*\(|base64_decode|gzinflate|system\s*\(|exec\s*\(|passthru|shell_exec|popen|proc_open|file_put_contents|fwrite|move_uploaded_file|curl_exec|fsockopen|include|require/i )
+        {
+            $add->('php_in_uploads');    # arquivos-guarda (index.php vazio, "silence is golden", 403) não contam
         }
-        $add->('kit_name') if $c->{name} =~ /\A(?:rezult|result|res|send|sender|post|next|mailer|telegram|tg|bot|logs?|login2|verify|validation|confirm|card|cc|otp|sms|pin|token|finish|processing|submit|enviar|envia|dados)\d*\.php\z/i;
+        $add->('kit_name') if $c->{name} =~ /\A(?:rezult|result|res|send|sender|post|next|mailer|logs?|login2|verify|validation|confirm|card|cc|otp|sms|pin|finish|processing|submit|enviar|envia|dados)\d*\.php\z/i;
     }
     if ( $type eq 'php' || $type eq 'js' || $type eq 'htaccess' ) {
         my $ab = qr{(?:anti-?bots?\b|killbot|blocker\.php|\$banned_?ips?\b|phishtank|safebrowsing\.google|netcraft|crawlerdetect|bot_?checker|ip_?blacklist)}i;
@@ -154,9 +169,10 @@ sub analyze {
         $add->( 'js_obfuscated', $jo ) if $s =~ $jo && $s =~ /[A-Za-z0-9+\/=%]{1500,}/;
     }
     if ( $type eq 'text' || $type eq 'html' ) {
-        my $line = qr{(?:pass(?:word)?|senha|pwd|cvv2?|cc_?num|cart[aã]o|card)\s*[:=|]\s*\S}i;
+        # linhas curtas e soltas do tipo "Senha: 1234" (resultado de kit), não código-fonte com $password = ...
+        my $line = qr{^[ \t]*(?:[\w ]{0,20}\b)?(?:pass(?:word)?|senha|pwd|cvv2?|cc_?num|cart[aã]o|card)\b[^\$\n]{0,10}?[:=|][ \t]*[^\s\$'"(;][^\n]{0,80}$}im;
         my $n = () = $s =~ /$line/g;
-        $add->( 'results_file', $line ) if $n >= 3 && ( $type eq 'text' || $s !~ /<(?:form|script|div)/i );
+        $add->( 'results_file', $line ) if $n >= 3 && $s !~ /<\?php|\bfunction\b|\$[a-z_]+\s*=/i && ( $type eq 'text' || $s !~ /<(?:form|script|div)/i );
     }
 
     my $score = 0;

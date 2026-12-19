@@ -144,8 +144,9 @@ sub scan_account {
     for my $dir ( sort keys %dirtags ) {
         next if $root{$dir};
         my $t = $dirtags{$dir};
-        next if !grep { $t->{$_} } @PhishingHunter::Rules::LOGIN_TAGS;
-        next if !grep { $t->{$_} } @PhishingHunter::Rules::EXFIL_TAGS;
+        my $strong_login = $t->{brand_title} || $t->{card_form} || $t->{bank_form};
+        my $strong_exfil = $t->{tg_exfil} || $t->{discord_exfil} || $t->{results_file} || $t->{save_creds} || $t->{mail_creds};
+        next if !( $strong_login && grep { $t->{$_} } @PhishingHunter::Rules::EXFIL_TAGS ) && !( $t->{password_form} && $strong_exfil );
         my @reasons = ( 'kit_dir', grep { $t->{$_} } ( @PhishingHunter::Rules::EXFIL_TAGS, @PhishingHunter::Rules::LOGIN_TAGS, 'antibot' ) );
         my $score = 70 + ( $t->{brand_title} ? 15 : 0 ) + ( $t->{antibot} ? 10 : 0 );
         push @kits, { path => $dir, score => $score, reasons => \@reasons, files => $t->{_files} };

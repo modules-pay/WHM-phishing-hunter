@@ -9,7 +9,7 @@ use warnings;
 use DBI ();
 use PhishingHunter ();
 
-use constant SCHEMA_VERSION => 1;
+use constant SCHEMA_VERSION => 2;
 
 my $DBH;
 my $PID = 0;
@@ -99,6 +99,9 @@ sub migrate {
                 q{CREATE INDEX IF NOT EXISTS idx_actions_user ON actions_log (cpuser, ts)},
                 q{CREATE TABLE IF NOT EXISTS scan_queue (cpuser TEXT PRIMARY KEY, requested_at INTEGER, requested_by TEXT)},
             );
+        }
+        if ( $v >= 1 && $v < 2 ) {
+            $dbh->do('UPDATE files SET size = -1');    # 1.0.1: regras revistas, relê todos os arquivos na próxima varredura
         }
         my %d = default_settings();
         my $s = $dbh->prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
