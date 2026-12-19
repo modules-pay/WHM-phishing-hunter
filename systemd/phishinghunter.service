@@ -1,0 +1,15 @@
+[Unit]
+Description=Phishing Hunter - detecção de kits de phishing e webshells nos sites (cPanel/WHM)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/cpanel/3rdparty/bin/perl /usr/local/phishinghunter/sbin/phishinghunterd
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=10
+Nice=19
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

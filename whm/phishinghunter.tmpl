@@ -1,0 +1,17 @@
+[%#
+    Phishing Hunter - layout do WHM (menu lateral, topo e rodapé)
+    Instalado em: /usr/local/cpanel/whostmgr/docroot/templates/phishinghunter.tmpl
+    O conteúdo é montado pelo index.cgi e chega em data.html.
+    theme = 'bootstrap' mantém as fontes do topo iguais às dos outros plugins (ex.: CSF).
+-%]
+[%
+USE Whostmgr;
+WRAPPER 'master_templates/master.tmpl'
+    header         = 'Phishing Hunter'
+    app_key        = 'phishinghunter'
+    skipbreadcrumb = 1
+    skipheader     = 1
+    theme          = 'bootstrap';
+-%]
+[% data.html %]
+[% END -%]

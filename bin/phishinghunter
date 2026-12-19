@@ -1,0 +1,86 @@
+#!/bin/bash
+# =============================================================================
+#  Phishing Hunter - comando de administração
+#
+#    phishinghunter status            situação do serviço e da última varredura
+#    phishinghunter start|stop|restart
+#    phishinghunter scan [CONTA...]   varre agora (só lê o que é novo ou mudou)
+#    phishinghunter rescan [CONTA...] relê todos os arquivos
+#    phishinghunter list [critical]   detecções abertas
+#    phishinghunter check ARQUIVO     analisa um arquivo e mostra a pontuação
+#    phishinghunter quarantine        itens na quarentena
+#    phishinghunter quarantine-add ID | restore ID | purge ID
+#    phishinghunter logs              últimas linhas do log
+#    phishinghunter update            baixa a última versão do GitHub e reinstala
+#    phishinghunter uninstall [--purge]
+#    phishinghunter version
+# =============================================================================
+
+APP=/usr/local/phishinghunter
+PERL=/usr/local/cpanel/3rdparty/bin/perl
+[ -x "$PERL" ] || PERL=perl
+PIDFILE=/var/run/phishinghunterd.pid
+LOG=/var/log/phishinghunter.log
+REPO="${PH_REPO:-modules-pay/WHM-phishing-hunter}"
+
+has_systemd() { command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/phishinghunter.service ]; }
+running_pid() {
+    [ -f "$PIDFILE" ] || return 1
+    local pid
+    pid="$(cat "$PIDFILE" 2>/dev/null)"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+need_root() { [ "$(id -u)" -eq 0 ] || { echo "Rode como root."; exit 1; }; }
+
+case "${1:-}" in
+    start)
+        need_root
+        if has_systemd; then systemctl start phishinghunter; exit $?; fi
+        if pid="$(running_pid)"; then echo "phishinghunterd já está rodando (pid $pid)."; exit 0; fi
+        "$PERL" "$APP/sbin/phishinghunterd" --daemon && sleep 1
+        pid="$(running_pid)" && echo "phishinghunterd iniciado (pid $pid)." || { echo "Falha ao iniciar; veja $LOG"; exit 1; }
+        ;;
+    stop)
+        need_root
+        if has_systemd; then systemctl stop phishinghunter; exit $?; fi
+        if pid="$(running_pid)"; then
+            kill "$pid"
+            for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+            echo "phishinghunterd parado."
+        else
+            echo "phishinghunterd não está rodando."
+        fi
+        ;;
+    restart) "$0" stop; "$0" start ;;
+    status)
+        if has_systemd; then systemctl --no-pager status phishinghunter | head -n 5
+        elif pid="$(running_pid)"; then echo "phishinghunterd rodando (pid $pid)"
+        else echo "phishinghunterd parado"; fi
+        "$PERL" -I"$APP/lib" -MPhishingHunter::Settings -MPhishingHunter::DB -e 'use utf8;
+            binmode STDOUT, ":encoding(UTF-8)";
+            my $t = PhishingHunter::Settings::get_int("last_scan");
+            print "Última varredura: ", ($t ? scalar(localtime $t) : "nunca"), "\n";
+            my %c = map { $_->[0] => $_->[1] } @{ PhishingHunter::DB::dbh()->selectall_arrayref(q{SELECT severity, COUNT(*) FROM detections WHERE status = "open" GROUP BY severity}) };
+            print "Abertas: ", ($c{critical} // 0), " crítica(s), ", ($c{warning} // 0), " suspeita(s)\n";
+            print "Versão: $PhishingHunter::VERSION\n";'
+        ;;
+    scan|rescan|list|check|quarantine|quarantine-add|restore|purge)
+        need_root; exec "$PERL" "$APP/scripts/run.pl" "$@" ;;
+    logs)
+        if has_systemd && [ ! -s "$LOG" ]; then journalctl -u phishinghunter -n 50 --no-pager; else tail -n 50 "$LOG"; fi
+        ;;
+    update)
+        need_root
+        mkdir -p /usr/src && cd /usr/src || exit 1
+        rm -rf /usr/src/phishing-hunter /usr/src/phishing-hunter.tgz
+        URL="https://github.com/$REPO/releases/latest/download/phishing-hunter.tgz"
+        echo "Baixando $URL"
+        if command -v wget >/dev/null 2>&1; then wget -q "$URL" -O phishing-hunter.tgz; else curl -fsSL "$URL" -o phishing-hunter.tgz; fi \
+            || { echo "Falha no download."; exit 1; }
+        tar -xzf phishing-hunter.tgz && cd phishing-hunter && bash install.sh
+        cd / || true
+        ;;
+    uninstall) need_root; shift; exec bash "$APP/uninstall.sh" "$@" ;;
+    version|-v|--version) cat "$APP/VERSION" ;;
+    *) sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

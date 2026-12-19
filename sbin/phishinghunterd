@@ -1,0 +1,81 @@
+#!/usr/local/cpanel/3rdparty/bin/perl
+# Phishing Hunter - serviço (daemon)
+#
+#  - a cada 30 s: verificações pedidas pelo painel ("Verificar agora")
+#  - a cada "scan_interval_min" (padrão 30): varredura de todas as contas; só arquivos novos ou
+#    alterados são lidos, o resto vem do cache (a primeira varredura lê tudo)
+#  - uma vez por dia: quarentena vencida e limpeza do histórico
+#
+# Roda com prioridade baixa de CPU e de disco (Nice=19, IOSchedulingClass=idle no systemd).
+
+use strict;
+use utf8;
+use warnings;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use POSIX ();
+use PhishingHunter ();
+use PhishingHunter::DB ();
+use PhishingHunter::Settings ();
+use PhishingHunter::Util ();
+use PhishingHunter::Jobs ();
+
+my $PIDFILE = $ENV{PH_PIDFILE} || '/var/run/phishinghunterd.pid';
+my $running = 1;
+
+if ( grep { $_ eq '--daemon' } @ARGV ) {
+    defined( my $pid = fork ) or die "fork: $!\n";
+    exit 0 if $pid;
+    POSIX::setsid();
+    open( STDIN,  '<',  '/dev/null' );
+    open( STDOUT, '>>', $PhishingHunter::LOG_FILE );
+    open( STDERR, '>>', $PhishingHunter::LOG_FILE );
+    POSIX::nice(19);
+    system( 'ionice', '-c3', '-p', $$ ) if -x '/usr/bin/ionice';
+}
+if ( open( my $fh, '>', $PIDFILE ) ) { print {$fh} $$; close $fh; }
+$0 = 'phishinghunterd';
+$SIG{TERM} = $SIG{INT} = sub { $running = 0; die "parando\n" if $PhishingHunter::Jobs::BUSY };
+$SIG{HUP}  = sub { PhishingHunter::Settings::clear_cache() };
+
+PhishingHunter::Util::log_msg("phishinghunterd $PhishingHunter::VERSION iniciado (pid $$)");
+
+my $last_queue = 0;
+while ($running) {
+    eval {
+        PhishingHunter::Settings::clear_cache();
+        if ( time - $last_queue >= 30 ) {
+            $last_queue = time;
+            my $n = PhishingHunter::Jobs::process_queue();
+            PhishingHunter::Util::log_msg("verificação pedida pelo painel: $n conta(s)") if $n;
+        }
+        my $every = PhishingHunter::Settings::get_int( 'scan_interval_min', 30 );
+        $every = 10 if $every < 10;
+        my $last  = PhishingHunter::Settings::get_int('last_scan');
+        my $asked = PhishingHunter::Settings::get_int('scan_all_requested') > $last;
+        if ( $asked || time - $last >= $every * 60 ) {
+            local $PhishingHunter::Jobs::BUSY = 1;
+            my $s = PhishingHunter::Jobs::scan();
+            if ( !$s->{skipped} ) {
+                my $msg = "varredura: $s->{accounts} conta(s), $s->{files} arquivo(s), $s->{read} lido(s), $s->{seconds}s";
+                $msg .= ", $s->{flagged} suspeito(s) novo(s) ou alterado(s), $s->{kits} kit(s)" if $s->{flagged} || $s->{kits};
+                $msg .= ", $s->{auto} em quarentena automática" if $s->{auto};
+                $msg .= ", $s->{emailed} alerta(s) enviado(s)" if $s->{emailed};
+                PhishingHunter::Util::log_msg($msg) if $s->{read} || $s->{flagged} || $s->{auto} || $asked || !$last;
+            }
+        }
+        my $today = PhishingHunter::Util::ymd(time);
+        my @t = localtime;
+        if ( $t[2] >= 3 && PhishingHunter::Settings::get('last_daily_day') ne $today ) {
+            PhishingHunter::Settings::set( 'last_daily_day', $today );
+            my $d = PhishingHunter::Jobs::daily();
+            PhishingHunter::Util::log_msg("tarefas diárias: $d->{purged} item(ns) apagado(s) da quarentena") if $d->{purged};
+        }
+        1;
+    } or do { my $e = $@ || ''; PhishingHunter::Util::log_msg("erro: $e") if $e ne "parando\n"; };
+    PhishingHunter::DB::disconnect();
+    sleep 5 if $running;
+}
+unlink $PIDFILE;
+PhishingHunter::Util::log_msg('phishinghunterd parado');
+exit 0;
